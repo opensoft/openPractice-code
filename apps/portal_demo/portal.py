@@ -342,7 +342,7 @@ class PortalUI:
     def family_detail(self, members):
         return " ".join(f"{NAMES[g.subject]} · {self.visit_line(row)}." for g, row in members)
 
-    def family_cancel_review(self, args, members):
+    def family_cancel_review(self, args, members, selected=None):
         _, _, selection, grant, anchor = args
         current = self.db.family_groups(*args[:-1], (anchor,))
         changed = "Family visits changed. Review current appointments."
@@ -351,14 +351,33 @@ class PortalUI:
             return self.screen()
         key = token_urlsafe(24)
 
-        def confirm():
-            done = self.db.cancel_family(*args, expected=members, key=key)
-            message = f"Cancelled {len(members)} family visits." if done else changed
-            self.navigate(lambda: self.patient_visits(selection, grant), message)
+        if selected is None:
+            selected = frozenset(g.subject for g, _ in members)
 
-        actions = [("Keep family visits", lambda: self.open_visits(grant)), ("Confirm family cancellation", confirm)]
-        return self.review_panel("Review family cancellation", f"Cancel all {len(members)} visits?",
-                                 self.family_detail(members), actions)
+        def toggle(subject):
+            updated = selected ^ {subject}
+            self.navigate(lambda: self.family_cancel_review(args, members, updated))
+
+        def confirm():
+            done = self.db.cancel_family(*args, expected=members, key=key, selected=selected)
+            count = "1 family visit" if len(selected) == 1 else f"{len(selected)} family visits"
+            self.navigate(lambda: self.patient_visits(selection, grant), f"Cancelled {count}." if done else changed)
+
+        actions = [("Keep family visits", lambda: self.open_visits(grant))]
+        details = []
+        for member, row in members:
+            subject = member.subject
+            cancel = subject in selected
+            verb = "Cancel" if cancel else "Keep"
+            details.append(f"{verb} {NAMES[subject]} · {self.visit_line(row)}.")
+            label = f"Keep {NAMES[subject]}'s visit" if cancel else f"Include {NAMES[subject]} in cancellation"
+            actions.append((label, lambda s=subject: toggle(s)))
+        question = "Choose visits to cancel."
+        if selected:
+            count = "all" if len(selected) == len(members) else f"{len(selected)} of"
+            question = f"Cancel {count} {len(members)} visits?"
+            actions.append(("Confirm family cancellation", confirm))
+        return self.review_panel("Review family cancellation", question, " ".join(details), actions)
 
     def move_review(self, selection, grant, row):
         args = self.who, self.session, selection, grant, row

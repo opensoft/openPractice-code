@@ -105,6 +105,53 @@ class UpcomingTests(TestCase):
         restored = Practice(self.path)
         self.assertEqual(restored.appointments(restored.login("maya")), before[-1:])
 
+    def test_choose_visits_and_preserve_anchor_after_restart(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        before = self.site.appointments(self.ui.session)
+        self.ui.open_visits(self.grants["eli"])
+        self.click("Review family cancellation")
+        self.click("Keep Eli")
+        self.click("Keep Maya")
+        self.assertNotIn("Confirm family cancellation", self.ui.render())
+        self.click("Include Maya")
+        page = json.loads(self.ui.render())["sections"][0]["lines"][0]
+        self.assertIn("Cancel 1 of 2 visits?", self.ui.render())
+        self.assertIn("Keep Eli ·", page)
+        self.assertIn("Cancel Maya ·", page)
+        self.click("Confirm family cancellation")
+        self.assertIn("Cancelled 1 family visit.", self.ui.render())
+        restored = Practice(self.path)
+        self.assertEqual(restored.appointments(restored.login("maya")), before[1:])
+
+    def test_partial_cancellation_binds_selection_and_rechecks_the_whole_receipt(self):
+        args, members = self.family_snapshot()
+
+        def cancel(selected):
+            return self.site.cancel_family(*args, expected=members, key="part", selected=selected)
+
+        for invalid in ([], ["eli", "eli"], ["nia"], ["maya", "nia"]):
+            with self.assertRaises(Held):
+                cancel(invalid)
+        self.assertTrue(cancel(["eli"]))
+        self.assertTrue(cancel(["eli"]))
+        for changed in (["maya"], ["eli", "maya"]):
+            with self.assertRaises(Held):
+                cancel(changed)
+        self.assertEqual([r["patient"] for r in self.site.appointments(self.ui.session)], ["maya"])
+
+    def test_revoked_access_to_kept_sibling_stops_partial_cancellation(self):
+        args, members = self.family_snapshot()
+        self.site.simulate_revocation("maya", self.site.login("maya"), self.grants["eli"])
+        self.assertFalse(self.site.cancel_family(*args, expected=members, key="part", selected=["maya"]))
+        with self.site.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM visits WHERE state='confirmed'").fetchone()[0], 2)
+
+    def test_stale_unselected_visit_blocks_partial_cancellation(self):
+        args, members = self.family_snapshot()
+        self.site.cancel_visit(*args, key="one")
+        self.assertFalse(self.site.cancel_family(*args, expected=members, key="part", selected=["eli"]))
+        self.assertEqual([r["patient"] for r in self.site.appointments(self.ui.session)], ["eli"])
+
     def test_family_cancel_retry_is_bound_to_all_members_and_permissions(self):
         args, members = self.family_snapshot()
         for _ in range(2):

@@ -49,6 +49,76 @@ class FridayTests(TestCase):
         self.assertIn("Fri Feb 05 · 1 requested · All pending on-demand", self.summary()[-2])
         self.assertIn("Fri Mar 05 · 1 requested · 1 fit · 0 pending", self.summary()[-1])
 
+    def suggestion(self):
+        proposals = []
+        capacity_lines(self.planner, self.planner.snapshot(), proposals=proposals)
+        return proposals[0]
+
+    def two_provider_suggestion(self):
+        self.ui.facility("N2")
+        for save in (True, False):
+            form = RosterForm(self.site, self.ui.session, "N2")
+            form.apply(self.ui, ["N2-2", "N2-3", "N2-4"], save=save, weekday=None if save else 4)
+        choice = self.suggestion()
+        self.assertEqual(len(choice.active), 2)
+        return choice
+
+    def test_confirm_suggested_team_for_one_day_only(self):
+        choice = self.two_provider_suggestion()
+        requests = self.planner.weekly_requests()
+        choice.confirm(self.planner)
+        with self.assertRaises(Held):
+            choice.confirm(self.planner)
+        restored = Practice(self.path)
+        self.planner = Planner(restored, restored.login("maya"))
+        self.assertIn("6 requested · 6 fit · 0 pending", self.summary()[1])
+        for shift in choice.active:
+            saved = shifts(self.planner, shift.provider)
+            self.assertEqual(saved[self.day].minutes, shift.minutes)
+            self.assertEqual(saved[DATES[1]].minutes, 0)
+        self.assertEqual(self.planner.weekly_requests(), requests)
+
+    def test_switching_roles_invalidates_the_team_action(self):
+        choice = self.two_provider_suggestion()
+        select_role(self.planner.session, "facility", "N1")
+        with self.assertRaises(PermissionError):
+            choice.confirm(self.planner)
+        with self.site.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM friday_coverage").fetchone()[0], 0)
+
+    def test_ignored_second_shift_rolls_back_first(self):
+        choice = self.two_provider_suggestion()
+        with self.site.connection() as db:
+            db.execute("CREATE TRIGGER ignore_second BEFORE INSERT ON friday_coverage "
+                       "WHEN (SELECT COUNT(*) FROM friday_coverage) > 0 BEGIN SELECT RAISE(IGNORE); END")
+        with self.assertRaises(Held):
+            choice.confirm(self.planner)
+        self.assertEqual(shifts(self.planner)[self.day].minutes, 0)
+        self.assertEqual(shifts(self.planner, SECOND)[self.day].minutes, 0)
+
+    def test_later_write_corrupting_first_shift_rolls_back_both(self):
+        choice = self.two_provider_suggestion()
+        with self.site.connection() as db:
+            db.execute("CREATE TRIGGER alter_first AFTER INSERT ON friday_coverage "
+                       "WHEN NEW.provider='Dr. Vale' BEGIN "
+                       "UPDATE friday_coverage SET minutes=0 WHERE provider='Dr. Choi'; END")
+        with self.assertRaises(Held):
+            choice.confirm(self.planner)
+        with self.site.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM friday_coverage").fetchone()[0], 0)
+
+    def test_confirmation_rechecks_changed_coverage_and_requests(self):
+        original = self.suggestion()
+        change(self.planner, Coverage(self.day), 60)
+        with self.assertRaises(Held):
+            original.confirm(self.planner)
+        updated = self.suggestion()
+        form = self.form()
+        self.ui.withdraw_request(form, form.weekly[0])
+        with self.assertRaises(Held):
+            updated.confirm(self.planner)
+        self.assertEqual(shifts(self.planner)[self.day].minutes, 60)
+
     def test_independent_routes_count_each_resident_once_and_survive_restart(self):
         self.ui.facility("N2")
         refs = ["N2-2", "N2-3", "N2-4"]

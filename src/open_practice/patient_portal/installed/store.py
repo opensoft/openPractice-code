@@ -64,7 +64,7 @@ def reserve_shift(v, site, day, window):
     blocks = v.db.get("round_shifts", key, [])
     if not 0 <= start < end <= 1440 or any(start < row["end"] and end > row["start"] for row in blocks):
         raise frappe.PermissionError
-    blocks.append(dict(site=site, start=start, end=end))
+    blocks.append({"site": site, "start": start, "end": end})
     v.db.put("round_shifts", key, blocks)
     if v.db.get("round_shifts", key) != blocks:
         raise frappe.PermissionError

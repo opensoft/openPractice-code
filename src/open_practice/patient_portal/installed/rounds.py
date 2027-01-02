@@ -286,14 +286,7 @@ def _save_date(v, site, ref, member, change):
     v.message = f"Requested {when} for {member['label']}. No time is reserved."
 
 
-def request_change(v, command, data):
-    """Rebuild the choices under the practice lock for each review and confirmation."""
-    site, ref = data["site"], data["ref"]
-    members = _roster(v, site)
-    rows = {k: r for k, r in visible_requests(v, site, members).items() if r["resident"] == ref}
-    if not rows:
-        raise frappe.PermissionError
-    member = members[ref]
+def _date_choices(v, site, ref, member, rows):
     # An occupied date still blocks duplicates even if the submitting shift cannot see it.
     existing = {k: r for k, r in current(v, site).items() if r["resident"] == ref}
     occupied = {r.get("day") for r in existing.values()}
@@ -304,6 +297,18 @@ def request_change(v, command, data):
     )
     options = _date_options(v, site, member, rows, occupied)
     revision = fingerprint([member, existing, rows])
+    return options, revision
+
+
+def request_change(v, command, data):
+    """Rebuild the choices under the practice lock for each review and confirmation."""
+    site, ref = data["site"], data["ref"]
+    members = _roster(v, site)
+    rows = {k: r for k, r in visible_requests(v, site, members).items() if r["resident"] == ref}
+    if not rows:
+        raise frappe.PermissionError
+    member = members[ref]
+    options, revision = _date_choices(v, site, ref, member, rows)
     actions = [v.button("Keep current requests", "site", site)]
     lines = sorted(f"{r.get('day') or 'Any date'} · {r['minutes']} min" for r in rows.values())
     if command == "resident_dates":

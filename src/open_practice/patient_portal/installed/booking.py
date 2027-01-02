@@ -40,18 +40,29 @@ def _resources(v, facility, provider):
 
 
 def _appointment(v, item):
-    return dict(
-        registry_practice=v.db.practice,
-        registry_office=v.policy["office"],
-        registry_patient=item["patient"],
-        registry_provider=item["provider"],
-        location=item["location"],
-        mode="in-person",
-        day=item["day"],
-        slot=item["slot"],
-        roster="[]",
-        visit_type=desk.STANDARD_VISIT,
-    )
+    return {
+        "registry_practice": v.db.practice,
+        "registry_office": v.policy["office"],
+        "registry_patient": item["patient"],
+        "registry_provider": item["provider"],
+        "location": item["location"],
+        "mode": "in-person",
+        "day": item["day"],
+        "slot": item["slot"],
+        "roster": "[]",
+        "visit_type": desk.STANDARD_VISIT,
+    }
+
+
+def _active_patient(v, patient, day, activity):
+    if (patient, day) not in activity:
+        try:
+            activity[patient, day] = lifecycle.allows_activity(
+                v.db.practice, patient, day, office=v.policy["office"]
+            )
+        except patients.PatientNotFound:
+            activity[patient, day] = False
+    return activity[patient, day]
 
 
 def _allocate(v, site, requests, members, windows, booked):
@@ -96,25 +107,18 @@ def _allocate(v, site, requests, members, windows, booked):
         day = shift.day.isoformat()
         if (patient, day) in occupied:
             return False
-        if (patient, day) not in activity:
-            try:
-                activity[patient, day] = lifecycle.allows_activity(
-                    v.db.practice, patient, day, office=v.policy["office"]
-                )
-            except patients.PatientNotFound:
-                activity[patient, day] = False
-        if not activity[patient, day]:
+        if not _active_patient(v, patient, day, activity):
             return False
-        item = dict(
-            resident=need.patient,
-            admission=member["start"],
-            patient=patient,
-            day=day,
-            slot=f"{first // 60:02d}:{first % 60:02d}",
-            minutes=need.minutes,
-            provider=shift.provider,
-            location=v.policy["sites"][site]["location"],
-        )
+        item = {
+            "resident": need.patient,
+            "admission": member["start"],
+            "patient": patient,
+            "day": day,
+            "slot": f"{first // 60:02d}:{first % 60:02d}",
+            "minutes": need.minutes,
+            "provider": shift.provider,
+            "location": v.policy["sites"][site]["location"],
+        }
         booking = {**_appointment(v, item), "portal_minutes": need.minutes}
         if not sessions.capacity_available(frappe.db, booking, zone=v.zone, snapshot=snapshot):
             return False
@@ -185,7 +189,9 @@ def offer(v, site, requests, actions):
     result = proposal(v, site, requests)
     if result:
         label = v.policy["sites"][site]["label"]
-        actions.append(v.button(f"Review visits · {label}", "book_review", dict(site=site, digest=result[0])))
+        actions.append(
+            v.button(f"Review visits · {label}", "book_review", {"site": site, "digest": result[0]})
+        )
 
 
 def _save(v, site, actor, assigned):
@@ -205,13 +211,13 @@ def _save(v, site, actor, assigned):
             action="book_session",
             request_id=uuid4().hex,
             subjects=[item["patient"], name],
-            after=dict(
-                day=item["day"],
-                slot=item["slot"],
-                minutes=item["minutes"],
-                provider=item["provider"],
-                location=item["location"],
-            ),
+            after={
+                "day": item["day"],
+                "slot": item["slot"],
+                "minutes": item["minutes"],
+                "provider": item["provider"],
+                "location": item["location"],
+            },
         )
     v.db.put("bookings", site, booked)
     if v.db.get("bookings", site) != booked:

@@ -60,12 +60,12 @@ def _upcoming(v, site, members):
         return {}
     link = frappe.db.get_value(
         sessions.SESSION_LOCATION,
-        dict(
-            name=location,
-            office=v.policy["office"],
-            alf_label=v.policy["sites"][site]["label"],
-            alf_contract_status="contracted",
-        ),
+        {
+            "name": location,
+            "office": v.policy["office"],
+            "alf_label": v.policy["sites"][site]["label"],
+            "alf_contract_status": "contracted",
+        },
         "alf_key",
         for_update=True,
     )
@@ -77,19 +77,19 @@ def _upcoming(v, site, members):
         member = members.get(booking["resident"])
         if booking["location"] != location or not _eligible(v, site, member, booking):
             continue
-        filters = dict(
-            name=booking["name"],
-            registry_practice=v.db.practice,
-            registry_office=v.policy["office"],
-            registry_patient=booking["patient"],
-            registry_provider=booking["provider"],
-            location=location,
-            day=booking["day"],
-            slot=booking["slot"],
-            stage="scheduled",
-            mode="in-person",
-            visit_type=desk.STANDARD_VISIT,
-        )
+        filters = {
+            "name": booking["name"],
+            "registry_practice": v.db.practice,
+            "registry_office": v.policy["office"],
+            "registry_patient": booking["patient"],
+            "registry_provider": booking["provider"],
+            "location": location,
+            "day": booking["day"],
+            "slot": booking["slot"],
+            "stage": "scheduled",
+            "mode": "in-person",
+            "visit_type": desk.STANDARD_VISIT,
+        }
         row = frappe.db.get_value(
             desk.APPOINTMENT, filters, ("modified", "events", "roster"), as_dict=True, for_update=True
         )
@@ -119,7 +119,7 @@ def append_visits(v, site, members, sections):
     actions, choices = [], []
     if pending:
         options, choices = v.select(pending, checked=False)
-        actions.append(v.button("Review acknowledgment", "ack_review", dict(site=site), options=options))
+        actions.append(v.button("Review acknowledgment", "ack_review", {"site": site}, options=options))
     sections.append(section("Upcoming visits", lines, actions, choices))
 
 
@@ -137,7 +137,7 @@ def handle(v, command, data):
         rounds._audit_roster(v, site, sorted(subjects))
         actions = [
             v.button("Back to roster", "site", site),
-            v.button("Confirm acknowledgment", "ack_confirm", dict(site=site, keys=keys)),
+            v.button("Confirm acknowledgment", "ack_confirm", {"site": site, "keys": keys}),
         ]
         lines = [
             v.zone,
@@ -149,7 +149,7 @@ def handle(v, command, data):
     # Revalidate the whole selection above before writing the first receipt under the practice lock.
     for key in keys:
         booking = visits[key][1]
-        receipt = dict(site=site, name=booking["name"], actor=v.user, at=v.db.now)
+        receipt = {"site": site, "name": booking["name"], "actor": v.user, "at": v.db.now}
         v.db.put("acknowledgment", key, receipt)
         if v.db.get("acknowledgment", key) != receipt:
             raise frappe.PermissionError

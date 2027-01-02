@@ -172,8 +172,7 @@ def _change_key(v, row, booking, appt):
     return fingerprint([_scope(v, row, booking), start.timestamp(), minutes, str(appt.modified), appt.events])
 
 
-def _calendar(v):
-    appointments, cancellable, movable = [], {}, {}
+def _scheduled_visits(v):
     fields = (
         "stage",
         "day",
@@ -187,36 +186,39 @@ def _calendar(v):
         "roster",
     )
     for row in v.db.get("grant", v.user, {}).values():
-        rights = row["rights"]
-        if "visits" not in rights or row["expires"] <= v.db.now:
+        if "visits" not in row["rights"] or row["expires"] <= v.db.now:
             continue
         for booking in v.db.get("visits", row["patient"], []):
             appt = frappe.db.get_value(
                 desk.APPOINTMENT, _scope(v, row, booking), fields, as_dict=True, for_update=True
             )
-            if (
-                appt
-                and appt.stage == "scheduled"
-                and lifecycle.allows_activity(
-                    v.db.practice, row["patient"], str(appt.day), office=v.policy["office"]
-                )
+            if not appt or appt.stage != "scheduled":
+                continue
+            if lifecycle.allows_activity(
+                v.db.practice, row["patient"], str(appt.day), office=v.policy["office"]
             ):
-                line = f"{row['label']} · {appt.day} {appt.slot} · {booking['minutes']} min · {appt.stage}"
-                appointments.append((line, row))
-                can_move = (
-                    "move" in rights
-                    and "schedule" in rights
-                    and any(day > str(appt.day) for day in _published(v))
-                )
-                if "cancel" not in rights and not can_move:
-                    continue
-                key = _change_key(v, row, booking, appt)
-                if key:
-                    entry = (line, row, booking, appt)
-                    if "cancel" in rights:
-                        cancellable[key] = entry
-                    if can_move:
-                        movable[key] = entry
+                yield row, booking, appt
+
+
+def _calendar(v):
+    appointments, cancellable, movable = [], {}, {}
+    for row, booking, appt in _scheduled_visits(v):
+        line = f"{row['label']} · {appt.day} {appt.slot} · {booking['minutes']} min · {appt.stage}"
+        appointments.append((line, row))
+        rights = row["rights"]
+        can_move = (
+            "move" in rights and "schedule" in rights and any(day > str(appt.day) for day in _published(v))
+        )
+        if "cancel" not in rights and not can_move:
+            continue
+        key = _change_key(v, row, booking, appt)
+        if not key:
+            continue
+        entry = (line, row, booking, appt)
+        if "cancel" in rights:
+            cancellable[key] = entry
+        if can_move:
+            movable[key] = entry
     return appointments, cancellable, movable
 
 
@@ -232,18 +234,20 @@ def _record_calendar(v, items):
         )
 
 
+def _retirement_events(v, appt, reason):
+    events = json.loads(appt.events or "[]")
+    if not isinstance(events, list) or not events or not isinstance(events[-1], dict):
+        raise frappe.PermissionError
+    if events[-1].get("stage") != "scheduled":
+        raise frappe.PermissionError
+    events.append({**_event("cancelled"), "recorded_by": v.user, "reason": reason})
+    return json.dumps(events)
+
+
 def _retire(v, selected, replacements=None):
     # The practice and all reviewed Desk rows remain locked until the transport commits.
-    pending = []
-    for _, row, booking, appt in selected:
-        events = json.loads(appt.events or "[]")
-        if not isinstance(events, list) or not events or not isinstance(events[-1], dict):
-            raise frappe.PermissionError
-        if events[-1].get("stage") != "scheduled":
-            raise frappe.PermissionError
-        reason = "moved" if replacements else "requested"
-        events.append({**_event("cancelled"), "recorded_by": v.user, "reason": reason})
-        pending.append((row, booking, json.dumps(events)))
+    reason = "moved" if replacements else "requested"
+    pending = [(row, booking, _retirement_events(v, appt, reason)) for _, row, booking, appt in selected]
     for row, booking, events in pending:
         frappe.db.set_value(desk.APPOINTMENT, booking["name"], {"stage": "cancelled", "events": events})
         subjects = [row["patient"], booking["name"]]
@@ -303,7 +307,10 @@ def home(v):
         actions.append(v.button("Schedule family", "family"))
     sections = []
     if actions or grants:
-        sections.append(section("Family", [row["label"] for row in grants.values()], actions))
+        names = [row["label"] for row in grants.values()]
+        if v.account["forms"] and not names:
+            names.append("Choose Add Login to submit household registrations for review.")
+        sections.append(section("Family", names, actions))
     sites = [
         v.button(v.policy["sites"][s]["label"], "site", s)
         for s, until in v.account["sites"].items()
@@ -328,8 +335,6 @@ def home(v):
         if movable:
             actions.append(v.button("Choose visits to move", "move_pick"))
         sections.append(section("Confirmed appointments", [line for line, _ in appointments], actions))
-    if v.account["forms"] and not grants:
-        sections[0]["lines"].append("Choose Add Login to submit household registrations for review.")
     return v.render("My Accounts", sections)
 
 
@@ -529,7 +534,7 @@ def move(v, command, data):
         lines.append("Your current appointments stay in place until you confirm.")
         actions = [
             v.button("Keep appointments", "home"),
-            v.button("Confirm move", "move_confirm", dict(keys=keys, signature=signature)),
+            v.button("Confirm move", "move_confirm", {"keys": keys, "signature": signature}),
         ]
         return v.render(
             "Review replacement appointments", [section(f"Same clinician · {v.zone}", lines, actions)]

@@ -717,20 +717,24 @@ def available_sources(db, booking, sources, *, override=False, staff=False, zone
     return allowed
 
 
-def _rounds_conflict(booking, day, start, *, zone=None, snapshot=None):
-    """A reserved development shift survives disabling either portal switch."""
+def _has_rounds_calendar(practice, snapshot):
     if getattr(getattr(frappe, "local", None), "site", None) != "registry.localhost":
         return False
+    if frappe.conf.get("open_practice_flutter_portal") == practice:
+        return True
+    # Plain registry acceptance sites have no portal storage. Check once per list.
+    table = "openpractice_portal_records"
+    cache = snapshot if snapshot is not None else {}
+    if table not in cache:
+        cache[table] = table in frappe.db.get_tables(cached=False)
+    return cache[table]
+
+
+def _rounds_conflict(booking, day, start, *, zone=None, snapshot=None):
+    """A reserved development shift survives disabling either portal switch."""
     practice = booking["registry_practice"]
-    if frappe.conf.get("open_practice_flutter_portal") != practice:
-        # A plain registry acceptance site has no portal storage. Only load
-        # that integration if it has actually been provisioned on this site.
-        table = "openpractice_portal_records"
-        cache = snapshot if snapshot is not None else {}
-        if table not in cache:
-            cache[table] = table in frappe.db.get_tables(cached=False)
-        if not cache[table]:
-            return False
+    if not _has_rounds_calendar(practice, snapshot):
+        return False
     from ..patient_portal.installed.store import shift_blocks
 
     minutes = booking.get("portal_minutes", 15)

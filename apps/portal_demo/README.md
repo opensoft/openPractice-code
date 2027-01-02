@@ -61,6 +61,8 @@ On a facility roster select one or more available residents, then choose **Save 
 
 When one resident has several pending dates on the same weekday, **Move 3 dates** (or the count shown) lists alternate weekdays available for every visible visit. Check each old and new date, then choose **Keep dates** or **Confirm new dates**. Each request stays in its original week. The practice still reviews each visit, even when it has confirmed a Friday shift. A conflicting change leaves the whole move unapplied.
 
+Choose **Add a date** to request another visit for a resident already on the list. Check the existing dates and current estimate, then select one additional date. The original requests and shared draft stay in place. The new request adds demand for practice review without reserving provider time.
+
 To withdraw several pending dates for one resident, choose **Review 3 dates** (or the count shown). Check the dates and minutes visible to your current facility login, then keep or withdraw those requests together. Other residents, dates outside your permission and booked visits are unchanged.
 
 For multiple pending requests on one date, choose **Review withdrawal**. Check the facility, date and list of residents. **Keep requests** leaves them in the queue. **Confirm withdrawal** archives all the displayed requests together. Other dates, appointments and provider coverage remain unchanged.

@@ -65,30 +65,43 @@ def visible_requests(v, site, members):
     return result
 
 
+def _future_dates(v, site):
+    return tuple(day for day in dates(v.policy, site) if interval(v, site, day)[0] > v.db.now)
+
+
+def _request_key(v, site, ref, member, when):
+    return fingerprint([site, ref, member["start"], when or "request", v.policy["week"]])
+
+
 def add_requests(v, site, members, command):
     if not v.selections:
         raise frappe.PermissionError
-    requests = v.db.get("needs", site, {})
-    existing = {(r["resident"], r["admission"], bool(r.get("day"))) for r in current(v, site).values()}
-    if any((ref, members[ref]["start"], command != "standing") in existing for ref in v.selections):
-        v.message = "A selected resident already has a different request. No requests were added."
+    standing = command == "standing"
+    days = _future_dates(v, site) if standing else (None,)
+    if not days:
+        v.message = "No future weekly shifts remain. Your draft is unchanged."
         return False
+    requests = v.db.get("needs", site, {})
+    selected = set(v.selections)
+    for prior in current(v, site).values():
+        if prior["resident"] not in selected:
+            continue
+        if (standing and not prior.get("day")) or (not standing and prior.get("day")):
+            v.message = "A selected resident already has a different request. No requests were added."
+            return False
     # A resident may already have one or two of the weekly dates. Preserve
     # each original estimate and fill only missing occurrences for this admission.
     occupied = {(r["resident"], r["admission"], r.get("day")) for r in requests.values()}
     before = len(requests)
-    days = dates(v.policy, site) if command == "standing" else (None,)
     for ref in v.selections:
         member = members[ref]
         for day in days:
             when = day.isoformat() if day else None
             if (ref, member["start"], when) in occupied:
                 continue
-            if day:
-                start, _ = interval(v, site, day)
-                if start <= v.db.now or not request_allowed(v, site, day, member, member["minutes"]):
-                    raise frappe.PermissionError
-            key = fingerprint([site, ref, member["start"], when or "request", v.policy["week"]])
+            if day and not request_allowed(v, site, day, member, member["minutes"]):
+                raise frappe.PermissionError
+            key = _request_key(v, site, ref, member, when)
             requests[key] = dict(
                 resident=ref,
                 admission=member["start"],
@@ -100,7 +113,9 @@ def add_requests(v, site, members, command):
     if len(requests) != before:
         v.db.put("needs", site, requests)
         v.db.revise()
-    v.message = f"{len(requests) - before} new requests. Practice review is required. No time is reserved."
+    added = len(requests) - before
+    noun = "request" if added == 1 else "requests"
+    v.message = f"{added} new {noun}. Practice review is required. No time is reserved."
     return True
 
 
@@ -138,6 +153,15 @@ def facility(v, command, data):
             or not set(v.selections) <= members.keys()
         ):
             raise frappe.PermissionError
+        if command == "standing":
+            available = [day.isoformat() for day in _future_dates(v, site)]
+            if not available or data.get("dates") != available:
+                v.message = (
+                    "Weekly dates changed. Review the remaining shifts."
+                    if available
+                    else "No future weekly shifts remain."
+                ) + " Your draft is unchanged."
+                return facility(v, "site", site)
         if command == "draft":
             saved = set(v.selections)
             v.message = "Saved for the next shift."
@@ -157,20 +181,24 @@ def facility(v, command, data):
     for option in choices:
         option["checked"] = options[option["ref"]] in saved
     context = dict(site=site, revision=draft["revision"], roster=fingerprint(members))
-    days = ", ".join(f"{d:%a %b %d}" for d in dates(v.policy, site))
+    future = _future_dates(v, site)
+    days = ", ".join(f"{d:%a %b %d}" for d in future)
+    weekly = {1: "Request remaining week", 2: "Request two weekly rounds", 3: "Request three weekly rounds"}
     actions = [
         v.button(label, op, context, options=options)
         for label, op in (
             ("Save for next shift", "draft"),
             ("Add to rounds", "request"),
-            ("Request three weekly rounds", "standing"),
         )
     ]
+    if future:
+        series = dict(context, dates=[day.isoformat() for day in future])
+        actions.append(v.button(weekly[len(future)], "standing", series, options=options))
     _audit_roster(v, site, members)
     lines = [
         f"{len(requests)} requests · {sum(r['minutes'] for r in requests.values())} minutes",
         "Add to rounds leaves the date and provider to the practice.",
-        f"Weekly requests · {days}.",
+        f"Weekly requests · {days}." if future else "No future weekly shifts remain.",
     ]
     sections = [section("Residents", lines, actions if choices else [], choices)]
     if saved:
@@ -210,7 +238,7 @@ def _date_options(v, site, member, rows, occupied):
 def _save_date(v, site, ref, member, change):
     source, when, minutes = change
     requests = v.db.get("needs", site, {})
-    key = fingerprint([site, ref, member["start"], when, v.policy["week"]])
+    key = _request_key(v, site, ref, member, when)
     if key in requests:
         raise frappe.PermissionError
     prior = requests.pop(source) if source else None

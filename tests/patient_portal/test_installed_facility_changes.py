@@ -97,7 +97,12 @@ class FacilityChanges(TestCase):
             "draft", "A", dict(revision=2, entries={"A1": self.member["start"], "A2": self.member["start"]})
         )
         for revision, expected in ((2, 2), (3, 0)):
-            context = dict(site="A", revision=revision, roster=rounds.fingerprint(self.members))
+            context = dict(
+                site="A",
+                revision=revision,
+                roster=rounds.fingerprint(self.members),
+                dates=[self.first, self.second, self.third],
+            )
             rounds.facility(self.v, "standing", context)
             self.assertTrue(self.v.message.startswith(f"{expected} new requests."))
             rows = self.pending()
@@ -110,6 +115,71 @@ class FacilityChanges(TestCase):
             self.assertEqual(self.db.get("draft", "A")["entries"], {"A2": self.member["start"]})
             self.assertEqual([r for r in self.db.get("needs", "A").values() if r["resident"] == "A2"], other)
             self.assertEqual(self.db.get("counter", "calendar"), 3)
+
+    def test_partial_series_skips_elapsed_date_without_backdating_or_losing_future_week(self):
+        self.apply("Choose date · " + self.second)
+        self.v.selections = ["A1"]
+        self.db.now = int(datetime(2029, 12, 31, 13, tzinfo=timezone.utc).timestamp())
+        self.assertTrue(rounds.add_requests(self.v, "A", self.members, "standing"))
+        self.assertEqual(sorted(r["day"] for r in self.pending()), [self.second, self.third])
+        self.assertTrue(self.v.message.startswith("1 new request."))
+        self.assertTrue(rounds.add_requests(self.v, "A", self.members, "standing"))
+        self.assertEqual(len(self.pending()), 2)
+
+    def test_open_series_must_be_reviewed_again_when_a_shift_starts(self):
+        self.apply("Choose date · " + self.second)
+        self.db.put("draft", "A", dict(revision=1, entries={"A1": self.member["start"]}))
+        self.v.selections = ["A1"]
+        self.db.now = int(datetime(2029, 12, 31, 12, 59, tzinfo=timezone.utc).timestamp())
+
+        def submit(screen, label):
+            (button,) = [item for item in screen[0]["actions"] if item["label"] == label]
+            command, data, _ = self.v.actions[button["key"]]
+            return rounds.facility(self.v, command, data)
+
+        before = deepcopy(self.db.rows)
+        screen = rounds.facility(self.v, "site", "A")
+        self.db.now += 60
+        refreshed = submit(screen, "Request three weekly rounds")
+        self.assertIn("Weekly dates changed", self.v.message)
+        self.assertEqual(before, self.db.rows)
+        self.assertTrue(refreshed[0]["choices"][0]["checked"])
+        submit(refreshed, "Request two weekly rounds")
+        self.assertEqual(sorted(row["day"] for row in self.pending()), [self.second, self.third])
+        self.assertFalse(self.db.get("draft", "A")["entries"])
+
+    def test_expired_series_keeps_shared_draft(self):
+        self.db.now += 18 * 86400
+        self.v.selections = ["A1"]
+        draft = dict(revision=1, entries={"A1": self.member["start"]})
+        self.db.put("draft", "A", draft)
+        before = deepcopy(self.db.rows)
+        rounds.facility(
+            self.v, "standing", dict(site="A", revision=1, roster=rounds.fingerprint(self.members))
+        )
+        self.assertEqual(self.db.rows, before)
+        self.assertIn("No future", self.v.message)
+
+    def test_new_admission_can_choose_a_date_used_by_an_earlier_stay(self):
+        self.apply("Choose date · " + self.first)
+        (old,) = self.pending()
+        self.member["start"] = self.db.now
+        self.v.selections = ["A1"]
+        self.assertTrue(rounds.add_requests(self.v, "A", self.members, "request"))
+        self.v.selections = []
+        self.apply("Choose date · " + self.first)
+        self.assertIn(old, self.pending())
+        self.assertEqual(len(self.pending()), 2)
+        active = [r for r in rounds.current(self.v, "A").values() if r["resident"] == "A1"]
+        self.assertEqual([(r["day"], r["admission"]) for r in active], [(self.first, self.db.now)])
+
+    def test_mixed_undated_and_dated_selection_refuses_whole_series(self):
+        self.apply("Choose date · " + self.first)
+        self.v.selections = ["A1", "A2"]
+        before = deepcopy(self.db.rows)
+        self.assertFalse(rounds.add_requests(self.v, "A", self.members, "standing"))
+        self.assertFalse(rounds.add_requests(self.v, "A", self.members, "request"))
+        self.assertEqual(self.db.rows, before)
 
     def test_other_coordinator_or_move_back_invalidates_old_confirmation(self):
         self.apply("Choose date · " + self.first)
